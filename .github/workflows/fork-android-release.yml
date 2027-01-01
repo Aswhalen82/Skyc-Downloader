@@ -1,0 +1,131 @@
+name: Fork Android Release APK
+
+on:
+  push:
+    tags:
+      - 'exp-*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish-apk:
+    name: Build & Publish Signed Android Release APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore fork signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_PASSWORD is missing in repository secrets."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 --decode --ignore-garbage > "$RUNNER_TEMP/skyc-release.p12"
+          chmod 600 "$RUNNER_TEMP/skyc-release.p12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Install dependencies and stamp build
+        run: |
+          npm install --no-audit --no-fund
+          node scripts/stamp-build.mjs
+          npx cap sync android
+
+      - name: Run Android release unit tests
+        run: |
+          cd android
+          bash gradlew :app:testReleaseUnitTest --no-daemon
+
+      - name: Build signed Android release APK
+        env:
+          SKYC_KEYSTORE_FILE: ${{ runner.temp }}/skyc-release.p12
+          SKYC_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          cd android
+          bash gradlew :app:assembleRelease --no-daemon
+
+      - name: Verify APK signature, non-debuggable flag, and checksum
+        id: verify
+        run: |
+          APK="Skyc-${{ github.ref_name }}-release.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "$APK"
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
+          if "$BUILD_TOOLS/aapt2" dump badging "$APK" | grep -q "application-debuggable"; then
+            echo "::error::Built APK is debuggable!"
+            exit 1
+          fi
+          APK_SHA256=$(sha256sum "$APK" | awk '{print $1}')
+          APK_SIZE=$(du -h "$APK" | awk '{print $1}')
+          CERT_SHA256=$("$BUILD_TOOLS/apksigner" verify --print-certs "$APK" | awk '/SHA-256 digest:/ {print $NF; exit}')
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          {
+            echo "apk_file=$APK"
+            echo "apk_sha256=$APK_SHA256"
+            echo "apk_size=$APK_SIZE"
+            echo "cert_sha256=$CERT_SHA256"
+            echo "short_sha=$SHORT_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Write release notes
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/fork-release-notes.md"
+          Build **release APK tes (non-debug)** terbaru dari repo fork `Aswhalen82/Skyc-Downloader` (basis `main` / `95b8691`).
+
+          > **Instalasi & Kunci Tanda Tangan**
+          > Ditandatangani dengan **keystore khusus fork yang sama** (`CN=Skyc Fork`, RSA 4096-bit, APK Signature Scheme v2).
+          > - Sudah pakai `exp-1.8.96-1` (`versionCode 11`)? APK ini (`versionCode 12`) bisa langsung dipasang **di atasnya tanpa uninstall**.
+          > - Masih pakai APK resmi `elskyx`? **Hapus dulu** sebelum memasang APK ini karena kunci tanda tangannya berbeda (file hasil unduhan tetap aman, riwayat di dalam aplikasi tereset).
+
+          ### Detail Build
+          - **File:** `${{ steps.verify.outputs.apk_file }}` (${{ steps.verify.outputs.apk_size }})
+          - **Package:** `com.skyc.downloader` (`versionName 1.8.97`, `versionCode 12`, `minSdk 24`, `targetSdk 34`)
+          - **Build type:** Release (`application-debuggable`: **NO**)
+          - **Build stamp:** `${{ steps.verify.outputs.short_sha }}`
+          - **APK SHA-256:** `${{ steps.verify.outputs.apk_sha256 }}`
+          - **Signer cert SHA-256:** `${{ steps.verify.outputs.cert_sha256 }}`
+
+          ### Yang Baru di Test Build Ini (sejak `exp-1.8.96-1`)
+          - **Sinkron upstream `v1.8.97`** (PR #3–#7: toast dedupe, Pixiv preview fix, label format, TeraBox ikon biru).
+          - **`505cc48`:** Fix infinite loop `showToast` (static `NodeList`), perbaiki tombol `REPO UPDATE` agar tidak download ulang installer lama, kembalikan strict check di `release.yml`, tambah `LICENSE` GPL-3.0.
+          - **`ab47458`:** Tambah `@keyframes pulse-dot` & `fadeIn`, helper `cleanDisplayText` & `needsNoReferrer` (Pixiv `pximg.net` only) di `download.js` & `share.js`, rapikan `landing/index.html`.
+          - **`7cdf191`:** Hapus file mati (`DownloadForegroundService.java` + permission `WAKE_LOCK`/`FOREGROUND_SERVICE*`, `headers.js`, binary legacy), tambah `verify_all.py` ke CI & unit test baru.
+          - **`e7c244c`:** **Async JSBridge** di `MainActivity.java` / `ShareActivity.java` / `httpHelper.js` / `storage.js` (anti-freeze saat download/request) + perketat cleartext HTTP lewat `network_security_config.xml` (loopback only).
+          - **`95b8691`:** Tambah `@keyframes shake` (PIN salah) & tes DOM flow `download.js` / `share.js`.
+
+          ### Verifikasi CI
+          - `:app:testReleaseUnitTest` lulus
+          - `:app:assembleRelease` lulus
+          - `apksigner verify` lulus (v2) & dicek non-debuggable via `aapt2 dump badging`
+          - Catatan: karena Android `network_security_config.xml` tidak mendukung wildcard CIDR (`192.168.*.*`), endpoint HTTP polos selain `localhost` / `127.0.0.1` / `10.0.2.2` diblokir.
+          EOF
+
+      - name: Publish GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Skyc ${{ github.ref_name }} (Fork Release APK)
+          body_path: ${{ runner.temp }}/fork-release-notes.md
+          prerelease: true
+          fail_on_unmatched_files: true
+          files: ${{ steps.verify.outputs.apk_file }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
